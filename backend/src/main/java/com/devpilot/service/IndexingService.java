@@ -1,14 +1,15 @@
 package com.devpilot.service;
 
+import com.devpilot.config.EmbeddingRetryConfig;
 import com.devpilot.model.Repository;
-import com.devpilot.model.User;
 import com.devpilot.model.enums.IndexStatus;
 import com.devpilot.repository.RepoRepository;
 import com.fasterxml.jackson.databind.JsonNode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
@@ -16,7 +17,6 @@ import java.time.LocalDateTime;
 import java.util.*;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class IndexingService {
 
@@ -26,6 +26,25 @@ public class IndexingService {
     private final CodeChunker codeChunker;
     private final VectorStore vectorStore;
     private final AuthService authService;
+    private final EmbeddingRetryConfig embeddingRetry;
+
+    // Self-reference via @Lazy to allow @Async proxy interception on self-calls
+    @Lazy
+    @Autowired
+    private IndexingService self;
+
+    public IndexingService(RepoRepository repoRepository, GitHubApiClient gitHubApiClient,
+                           CodeFileFilter codeFileFilter, CodeChunker codeChunker,
+                           VectorStore vectorStore, AuthService authService,
+                           EmbeddingRetryConfig embeddingRetry) {
+        this.repoRepository = repoRepository;
+        this.gitHubApiClient = gitHubApiClient;
+        this.codeFileFilter = codeFileFilter;
+        this.codeChunker = codeChunker;
+        this.vectorStore = vectorStore;
+        this.authService = authService;
+        this.embeddingRetry = embeddingRetry;
+    }
 
     /**
      * Trigger indexing for a repository. Runs asynchronously.
@@ -43,13 +62,13 @@ public class IndexingService {
         repo.setIndexedAt(null);
         repoRepository.save(repo);
 
-        // Start async indexing
-        indexAsync(repoId);
+        // Start async indexing (via self proxy to honour @Async AOP interception)
+        self.indexAsync(repoId);
     }
 
     @Async("indexingExecutor")
     public void indexAsync(Long repoId) {
-        Repository repo = repoRepository.findById(repoId).orElse(null);
+        Repository repo = repoRepository.findWithUserById(repoId).orElse(null);
         if (repo == null) return;
 
         try {
@@ -87,8 +106,7 @@ public class IndexingService {
 
         log.info("Found {} indexable files in {}/{}", indexableFiles.size(), repo.getOwner(), repo.getName());
 
-        // Step 4: Process each file
-        List<Document> batch = new ArrayList<>();
+        // Step 4: Process each file — embed one chunk at a time with steady pacing
         int filesProcessed = 0;
         int totalChunks = 0;
 
@@ -106,6 +124,8 @@ public class IndexingService {
                 // Chunk the file
                 List<CodeChunker.CodeChunk> chunks = codeChunker.chunkFile(filePath, content);
 
+                // Collect all chunks from this file
+                List<Document> fileBatch = new ArrayList<>();
                 for (CodeChunker.CodeChunk chunk : chunks) {
                     Map<String, Object> metadata = new HashMap<>();
                     metadata.put("repoId", repo.getId().toString());
@@ -115,42 +135,31 @@ public class IndexingService {
                     metadata.put("endLine", chunk.endLine());
                     metadata.put("language", repo.getLanguage() != null ? repo.getLanguage() : "unknown");
 
-                    Document doc = new Document(chunk.toEmbeddingText(), metadata);
-                    batch.add(doc);
+                    fileBatch.add(new Document(chunk.toEmbeddingText(), metadata));
                     totalChunks++;
                 }
 
+                // Embed ALL chunks of this file in ONE API call = 1 request counted against quota
+                // Uses retry-with-backoff for 429 rate-limit errors
+                embeddingRetry.addWithRetry(vectorStore, fileBatch);
+
                 filesProcessed++;
 
-                // Batch add to vector store every 32 documents
-                if (batch.size() >= 32) {
-                    vectorStore.add(batch);
-                    batch.clear();
-                }
+                // Update progress after every file
+                repo.setFilesProcessed(filesProcessed);
+                repo.setChunkCount(totalChunks);
+                repoRepository.save(repo);
 
-                // Update progress every 5 files
-                if (filesProcessed % 5 == 0) {
-                    repo.setFilesProcessed(filesProcessed);
-                    repo.setChunkCount(totalChunks);
-                    repoRepository.save(repo);
-                }
-
-                // Rate limiting: small delay between API calls
-                if (filesProcessed % 10 == 0) {
-                    Thread.sleep(500);
-                }
+                // 650ms between files = ~92 req/min, safely under the 100 RPM free-tier limit
+                Thread.sleep(650);
 
             } catch (Exception e) {
                 log.warn("Error processing file {}: {}", filePath, e.getMessage());
                 filesProcessed++;
-                // Continue with next file
             }
         }
 
-        // Add remaining batch
-        if (!batch.isEmpty()) {
-            vectorStore.add(batch);
-        }
+        // nothing to flush — each chunk was added individually
 
         // Mark as ready
         repo.setIndexStatus(IndexStatus.READY);

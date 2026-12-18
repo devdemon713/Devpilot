@@ -34,10 +34,13 @@ public class AuthService {
     @Value("${app.frontend-url}")
     private String frontendUrl;
 
+    @Value("${app.backend-url}")
+    private String backendUrl;
+
     public String getGitHubAuthUrl() {
         return "https://github.com/login/oauth/authorize?client_id=" + clientId
                 + "&scope=read:user,repo"
-                + "&redirect_uri=http://localhost:8080/api/auth/github/callback";
+                + "&redirect_uri=" + backendUrl + "/api/auth/github/callback";
     }
 
     public User handleGitHubCallback(String code, HttpSession session) {

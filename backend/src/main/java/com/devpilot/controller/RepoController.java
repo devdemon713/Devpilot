@@ -9,6 +9,7 @@ import com.devpilot.service.RepoService;
 import jakarta.servlet.http.HttpSession;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -48,8 +49,16 @@ public class RepoController {
             return ResponseEntity.status(401).body(Map.of("error", "Not authenticated. Please login with GitHub first."));
         }
 
-        List<Repository> repos = repoService.syncUserRepos(user);
-        return ResponseEntity.ok(repos.stream().map(RepoDTO::toResponse).toList());
+        try {
+            List<Repository> repos = repoService.syncUserRepos(user);
+            return ResponseEntity.ok(repos.stream().map(RepoDTO::toResponse).toList());
+        } catch (RestClientResponseException e) {
+            return ResponseEntity.status(e.getStatusCode())
+                    .body(Map.of("error", "GitHub sync failed: " + e.getStatusText()));
+        } catch (Exception e) {
+            return ResponseEntity.internalServerError()
+                    .body(Map.of("error", "GitHub sync failed: " + e.getMessage()));
+        }
     }
 
     /**
