@@ -15,6 +15,9 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestTemplate;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -34,13 +37,11 @@ public class AuthService {
     @Value("${app.frontend-url}")
     private String frontendUrl;
 
-    @Value("${app.backend-url}")
-    private String backendUrl;
-
     public String getGitHubAuthUrl() {
+        String callbackUrl = frontendUrl + "/api/auth/github/callback";
         return "https://github.com/login/oauth/authorize?client_id=" + clientId
                 + "&scope=read:user,repo"
-                + "&redirect_uri=" + backendUrl + "/api/auth/github/callback";
+                + "&redirect_uri=" + URLEncoder.encode(callbackUrl, StandardCharsets.UTF_8);
     }
 
     public User handleGitHubCallback(String code, HttpSession session) {
